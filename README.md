@@ -20,7 +20,10 @@ The service runs a single loop:
 3. **Write the dump to disk.** The gzip payload is saved to
    `dump_dir/export_<UTC-timestamp>.json.gz`.
 4. **Import into local VictoriaMetrics.** The same gzip payload is `POST`ed to the
-   local `import_url` with `Content-Encoding: gzip`.
+   local `import_url` with `Content-Encoding: gzip`. If the import endpoint requires
+   credentials (for example VictoriaMetrics behind
+   [vmauth](https://docs.victoriametrics.com/victoriametrics/vmauth/)), an
+   `Authorization` header is added; see the `[local]` options.
 5. **Sleep** for the remainder of the interval, then repeat.
 
 An optional **backfill** can re-dump a longer window on a schedule to fill gaps
@@ -97,7 +100,8 @@ systemd escalates to `SIGKILL`.
 - The `export_url` **path must be the x10k cluster management IP or DNS name**.
   (A 404 means the path is wrong, not an auth problem.)
 - A running **local VictoriaMetrics** reachable at `import_url`
-  (default `http://localhost:8428/api/v1/import`).
+  (default `http://localhost:8428/api/v1/import`), directly or through vmauth.
+  An import endpoint that requires credentials must be reached over `https://`.
 
 **Filesystem permissions** (as the service user)
 
@@ -138,9 +142,17 @@ environment variables. The script prefers `DUMPER_CLIENT_ID` /
 sudo tee /etc/x10k_performance_telemetry_dumper/secrets.env >/dev/null <<'EOF'
 DUMPER_CLIENT_ID=your-client-id
 DUMPER_CLIENT_SECRET=your-client-secret
+# Only if the import endpoint requires credentials (e.g. vmauth):
+# DUMPER_IMPORT_USERNAME=your-import-user
+# DUMPER_IMPORT_PASSWORD=your-import-password
+# DUMPER_IMPORT_BEARER_TOKEN=your-import-token
 EOF
 sudo chmod 600 /etc/x10k_performance_telemetry_dumper/secrets.env
 ```
+
+The optional import-endpoint credentials work the same way: `DUMPER_IMPORT_USERNAME`,
+`DUMPER_IMPORT_PASSWORD` and `DUMPER_IMPORT_BEARER_TOKEN` take precedence over
+`[local] username`, `password` and `bearer_token`.
 
 Then reference it from the unit file (see below) with `EnvironmentFile=`.
 
@@ -160,7 +172,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Uncomment to load DUMPER_CLIENT_ID / DUMPER_CLIENT_SECRET from a root-only file (see README 3.2).
+# Uncomment to load DUMPER_CLIENT_ID / DUMPER_CLIENT_SECRET (and any DUMPER_IMPORT_* credentials) from a root-only file (see README 3.2).
 # EnvironmentFile=/etc/x10k_performance_telemetry_dumper/secrets.env
 ExecStart=/usr/bin/python3 /core/victoria_metrics_importer/x10k_performance_telemetry_dumper/asynchronous_dump.py --config /etc/x10k_performance_telemetry_dumper/config.ini
 Restart=always
@@ -331,6 +343,16 @@ backfill on the first cycle, then every `interval_seconds`.
 | `verify_tls` | `false` | TLS verification for the import request (usually plain HTTP to localhost). |
 | `use_proxy` | `false` | Whether to honor proxy env vars for the import request. |
 | `timeout_seconds` | `60` | Per-request timeout for the import. |
+| `username` | *(empty)* | Optional. Username for HTTP basic auth on the import endpoint (e.g. a vmauth user). The `DUMPER_IMPORT_USERNAME` env var wins. |
+| `password` | *(empty)* | Optional. Password for `username`. The `DUMPER_IMPORT_PASSWORD` env var wins. |
+| `bearer_token` | *(empty)* | Optional. Sent as `Authorization: Bearer <token>`. Use instead of `username`/`password`, not together. The `DUMPER_IMPORT_BEARER_TOKEN` env var wins. |
+
+When any import credential is set, `import_url` must start with `https://`; the
+service refuses to start otherwise. `verify_tls` still controls whether the server
+certificate is checked. Credential values are read literally, so a `%` needs no
+escaping. Do not put credentials in the URL itself (`https://user:pass@host/...`);
+that is rejected at startup. Redirects from the import endpoint are not followed, so
+`import_url` must point at the final endpoint.
 
 ### `[auth]` — OAuth token
 
@@ -357,7 +379,9 @@ backfill on the first cycle, then every `interval_seconds`.
   (`update-ca-certificates`) so verification succeeds. Connect by the DNS name in
   the certificate (not a bare IP) so hostname checks pass.
 - The `[local]` endpoint is typically `http://localhost:8428`, so TLS does not
-  apply there.
+  apply there. If it requires credentials (e.g. vmauth), it must be `https://`, and
+  the credentials are best supplied through the `DUMPER_IMPORT_*` environment
+  variables (section 3.2) rather than `config.ini`.
 
 ---
 
@@ -372,3 +396,8 @@ backfill on the first cycle, then every `interval_seconds`.
 | Can't write the log file | The `log_file` directory isn't writable by the service user. The service logs a warning and falls back to stdout/journal only; point `log_file` elsewhere or fix permissions to restore file logging. |
 | Disk filling up | `delete_after_import = false` and `keep_last_dumps = 0` keeps every dump. Set `keep_last_dumps` to a rolling limit, set `delete_after_import = true`, or add external cleanup for `dump_dir`. |
 | `import returned HTTP ...` | Local VictoriaMetrics not running/reachable at `import_url`, or payload rejected. |
+| `Import endpoint requires credentials (HTTP 401/403)` | The endpoint (e.g. vmauth) needs authentication. Set `[local] username`/`password` or `bearer_token`, or the `DUMPER_IMPORT_*` env vars. |
+| `Import endpoint rejected the credentials (HTTP 401/403)` | The configured import credentials don't match a vmauth user. Check `username`/`password` or `bearer_token`. |
+| `Import endpoint redirected (HTTP 3xx)` | Redirects are not followed. Set `import_url` to the final URL (scheme, host, port and path). |
+| Startup: `[local] import_url must use https://...` | Import credentials are configured but `import_url` is not `https://`. Use the endpoint's `https://` URL. |
+| Startup: `[local] import_url must not contain credentials...` | Remove `user:pass@` from `import_url` and use `[local] username`/`password` or `bearer_token` instead. |

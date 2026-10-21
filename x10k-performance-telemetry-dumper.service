@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Uncomment the line below to load DUMPER_CLIENT_ID / DUMPER_CLIENT_SECRET from a root-only .env file (see README).
+# Uncomment the line below to load DUMPER_CLIENT_ID / DUMPER_CLIENT_SECRET (and any DUMPER_IMPORT_* credentials) from a root-only .env file (see README).
 # EnvironmentFile=/etc/x10k_performance_telemetry_dumper/secrets.env
 ExecStart=/usr/bin/python3 /usr/local/bin/x10k_performance_telemetry_dumper/asynchronous_dump.py --config /etc/x10k_performance_telemetry_dumper/config.ini
 Restart=always

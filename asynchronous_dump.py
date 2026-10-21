@@ -10,6 +10,10 @@ renewed when either of these is true:
   1. It has not been renewed within `token_refresh_interval` (default 3300s).
   2. A dump request fails to authenticate (HTTP 401/403).
 
+The local import endpoint can optionally require credentials (for example
+VictoriaMetrics behind vmauth): HTTP basic auth or a bearer token, sent over
+https only.
+
 Designed to be run as a systemd service. Uses only the Python standard library.
 """
 
@@ -68,7 +72,16 @@ def load_config(path):
         """Prefer an environment variable over the config file for a credential."""
         return os.environ.get(env_var) or get(section, option, required=True)
 
-    return {
+    def optional_secret(env_var, section, option):
+        """Optional credential: env var wins; file value read literally (no % interpolation)."""
+        value = os.environ.get(env_var)
+        if value:
+            return value
+        if parser.has_option(section, option):
+            return parser.get(section, option, raw=True).strip()
+        return ""
+
+    config = {
         "path": path,
         # general
         "dump_dir": get("general", "dump_dir", required=True),
@@ -92,6 +105,13 @@ def load_config(path):
         "local_verify_tls": get_bool("local", "verify_tls", False),
         "local_use_proxy": get_bool("local", "use_proxy", False),
         "local_timeout": get_int("local", "timeout_seconds", 60),
+        # optional import credentials (env: DUMPER_IMPORT_USERNAME / DUMPER_IMPORT_PASSWORD /
+        # DUMPER_IMPORT_BEARER_TOKEN)
+        "import_username": optional_secret("DUMPER_IMPORT_USERNAME", "local", "username"),
+        "import_password": optional_secret("DUMPER_IMPORT_PASSWORD", "local", "password"),
+        "import_bearer_token": optional_secret(
+            "DUMPER_IMPORT_BEARER_TOKEN", "local", "bearer_token"
+        ),
         # auth (secrets may come from env: DUMPER_CLIENT_ID / DUMPER_CLIENT_SECRET)
         "auth_url": get("auth", "auth_url", required=True),
         "client_id": secret("DUMPER_CLIENT_ID", "auth", "client_id"),
@@ -101,15 +121,50 @@ def load_config(path):
         "auth_use_proxy": get_bool("auth", "use_proxy", False),
         "auth_timeout": get_int("auth", "timeout_seconds", 30),
     }
+    check_import_auth(config)
+    return config
+
+
+def check_import_auth(config):
+    """Reject unsafe or ambiguous import-endpoint credential settings.
+
+    Error messages name the setting but never include its value.
+    """
+    parts = urllib.parse.urlsplit(config["import_url"])
+    if "@" in parts.netloc:
+        raise ValueError(
+            "[local] import_url must not contain credentials; use [local] username/password "
+            "or bearer_token (or the DUMPER_IMPORT_* environment variables) instead."
+        )
+    user = config["import_username"]
+    password = config["import_password"]
+    token = config["import_bearer_token"]
+    if token and (user or password):
+        raise ValueError("[local] set either bearer_token or username/password, not both.")
+    if password and not user:
+        raise ValueError("[local] password is set but username is empty.")
+    if (user or token) and parts.scheme.lower() != "https":
+        raise ValueError(
+            "[local] import_url must use https:// when import credentials are configured."
+        )
 
 
 # ── HTTP helpers ────────────────────────────────────────────────────────────
 
-def build_opener(verify_tls, use_proxy):
-    """Build a urllib opener honouring TLS-verify and proxy preferences."""
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Return 3xx responses to the caller instead of following them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def build_opener(verify_tls, use_proxy, follow_redirects=True):
+    """Build a urllib opener honouring TLS-verify, proxy and redirect preferences."""
     handlers = []
     if not use_proxy:
         handlers.append(urllib.request.ProxyHandler({}))  # disable all proxies
+    if not follow_redirects:
+        handlers.append(_NoRedirect())
     ctx = ssl.create_default_context()
     if not verify_tls:
         ctx.check_hostname = False
@@ -223,17 +278,56 @@ def export_window(config, token, window_seconds):
     return body
 
 
+def import_auth_header(config):
+    """Authorization header value for the import endpoint, or None if not configured."""
+    if config["import_bearer_token"]:
+        return f"Bearer {config['import_bearer_token']}"
+    if config["import_username"]:
+        return basic_auth_header(config["import_username"], config["import_password"])
+    return None
+
+
 def import_dump(config, gzipped):
     """Import gzip-compressed export bytes into the local VictoriaMetrics."""
-    opener = build_opener(config["local_verify_tls"], config["local_use_proxy"])
+    headers = {"Content-Encoding": "gzip"}
+    auth = import_auth_header(config)
+    if auth:
+        headers["Authorization"] = auth
+    # Redirects are not followed: urllib would turn the POST into a bodiless GET and
+    # forward the Authorization header to the new location.
+    opener = build_opener(
+        config["local_verify_tls"], config["local_use_proxy"], follow_redirects=False
+    )
     status, body = http_request(
         opener,
         config["import_url"],
         method="POST",
-        headers={"Content-Encoding": "gzip"},
+        headers=headers,
         data=gzipped,
         timeout=config["local_timeout"],
     )
+    if status in (401, 403):
+        if auth:
+            LOG.error(
+                "Import endpoint rejected the credentials (HTTP %s) — check [local] "
+                "username/password or bearer_token.",
+                status,
+            )
+        else:
+            LOG.error(
+                "Import endpoint requires credentials (HTTP %s) — set [local] "
+                "username/password or bearer_token.",
+                status,
+            )
+        # No response body here: an auth proxy may echo the rejected credentials.
+        raise RuntimeError(f"import returned HTTP {status}")
+    if 300 <= status < 400:
+        LOG.error(
+            "Import endpoint redirected (HTTP %s); redirects are not followed — set "
+            "import_url to the final URL.",
+            status,
+        )
+        raise RuntimeError(f"import returned HTTP {status}")
     if status not in (200, 204):
         raise RuntimeError(f"import returned HTTP {status}: {body[:200]!r}")
 
