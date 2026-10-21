@@ -1,0 +1,17 @@
+[Unit]
+Description=HPE Alletra Storage MP X10000 Performance Telemetry Dumper (periodic VictoriaMetrics export/import)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Uncomment the line below to load DUMPER_CLIENT_ID / DUMPER_CLIENT_SECRET from a root-only .env file (see README).
+# EnvironmentFile=/etc/x10k_performance_telemetry_dumper/secrets.env
+ExecStart=/usr/bin/python3 /usr/local/bin/x10k_performance_telemetry_dumper/asynchronous_dump.py --config /etc/x10k_performance_telemetry_dumper/config.ini
+Restart=always
+RestartSec=5
+# Give the service time to finish the in-flight cycle on stop.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
