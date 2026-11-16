@@ -101,7 +101,7 @@ def load_config(path):
         "token_refresh_interval": get_int("auth", "token_refresh_interval", 3600),
         "auth_verify_tls": get_bool("auth", "verify_tls", False),
         "auth_use_proxy": get_bool("auth", "use_proxy", False),
-        "auth_timeout": get_int("auth", "timeout_seconds", 30),
+        "auth_timeout": get_int("auth", "timeout_seconds", 60),
     }
 
 
@@ -172,7 +172,7 @@ def refresh_token(config, reason):
                 "Token endpoint rejected credentials (HTTP %s) — check client_id/client_secret.",
                 status,
             )
-        raise RuntimeError(f"Token endpoint returned HTTP {status}: {resp[:200]!r}")
+        raise RuntimeError(f"Token request returned HTTP {status}: {resp[:200]!r}")
     try:
         token = json.loads(resp).get("access_token")
     except json.JSONDecodeError as exc:
@@ -237,7 +237,7 @@ def import_dump(config, gzipped):
         timeout=config["local_timeout"],
     )
     if status not in (200, 204):
-        raise RuntimeError(f"import returned HTTP {status}: {body[:200]!r}")
+        raise RuntimeError(f"Import request returned HTTP {status}: {body[:200]!r}")
 
 
 def is_gzip(data):

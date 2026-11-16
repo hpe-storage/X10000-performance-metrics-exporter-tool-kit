@@ -171,6 +171,42 @@ def test_parse_duration():
             check(f"duration: reject '{bad}'", True)
 
 
+def test_manual_export_default_duration():
+    import logging
+
+    d.http_request = FakeHTTP()
+    seen = []
+    orig_dump_window = d.dump_window
+    root = logging.getLogger()
+    saved_handlers = root.handlers[:]
+    saved_level = root.level
+    try:
+        d.dump_window = lambda cfg, st, window, prefix: seen.append((window, prefix)) or st
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = os.path.join(tmp, "test.ini")
+            with open(ini_path, "w") as fh:
+                fh.write(
+                    "[general]\n"
+                    f"dump_dir = {tmp}\n"
+                    "[source]\n"
+                    "export_url = https://example/api/v1/export\n"
+                    "[local]\n"
+                    "import_url = http://localhost:8428/api/v1/import\n"
+                    "[auth]\n"
+                    "auth_url = https://example/oauth/token\n"
+                    "client_id = id\n"
+                    "client_secret = sec\n"
+                )
+            bf.main(["-c", ini_path])
+            bf.main(["-c", ini_path, "-d", "90m"])
+    finally:
+        d.dump_window = orig_dump_window
+        root.handlers = saved_handlers
+        root.level = saved_level
+    check("manual_export: --duration defaults to 24h", seen[:1] == [(86400, "manual-export")], seen)
+    check("manual_export: explicit --duration is honoured", seen[1:] == [(5400, "manual-export")], seen)
+
+
 # ── 4. Token management ──────────────────────────────────────────────────────
 def test_token():
     fake = FakeHTTP()
@@ -448,7 +484,8 @@ def test_main_startup_failure():
 def main():
     orig = d.http_request
     tests = [
-        test_config_loading, test_helpers, test_parse_duration, test_token,
+        test_config_loading, test_helpers, test_parse_duration,
+        test_manual_export_default_duration, test_token,
         test_export_import, test_dump_window, test_pruning, test_interruptible_sleep,
         test_setup_logging_fallback, test_main_startup_failure,
     ]
