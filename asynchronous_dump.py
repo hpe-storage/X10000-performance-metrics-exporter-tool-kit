@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright Hewlett Packard Enterprise Development LP
+# SPDX-License-Identifier: MIT
 """Periodic performance telemetry dumper (exporter/importer) for HPE Alletra Storage MP X10000.
 
 Every `dump_interval_seconds` (default 15s) this service exports the last

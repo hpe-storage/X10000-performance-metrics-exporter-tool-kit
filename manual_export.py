@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright Hewlett Packard Enterprise Development LP
+# SPDX-License-Identifier: MIT
 """One-time manual export for the X10k Performance Telemetry Dumper.
 
 Exports a single user-specified window from the remote endpoint and imports it
