@@ -1,8 +1,23 @@
-# X10k Performance Telemetry Dumper
+# HPE Alletra Storage MP X10000 Performance Metrics Exporter
 
-A small, dependency-free Python 3 service that periodically copies recent metrics
-from a remote X10K endpoint into a **local** VictoriaMetrics instance. It is
-intended to run as a `systemd` service that starts on boot.
+> **Read the Configuration Guide first.** The
+> [Configuration Guide — HPE Alletra Storage MP X10000 Performance Metrics Exporter](https://hpe.seismic.com/apps/doccenter/f886fa73-da91-4847-a398-021a9f667214/doc/%25252Fddcae0da31-84a4-4cdc-ad4e-47b940ce75d4%25252FdfNjkzNjQ0YjMtYjMzZS00M2ZlLWFlZmUtMTE3YWEzMTNlYTJk%25252CPT0%25253D%25252CQ29uZmlndXJhdGlvbiBHdWlkZQ%25253D%25253D%25252Flff6831428-bfe0-4857-a5dd-d5992386acb4//)
+> (document `a00164008ENW`) is the primary reference for this tool kit. It walks
+> through the complete setup: installing VictoriaMetrics and Grafana, importing
+> the dashboard, creating the X10000 client credentials, and installing,
+> configuring and running the exporter.
+>
+> The guide is hosted on HPE Seismic and requires an HPE Seismic sign-in. If you
+> cannot open it, contact your HPE representative.
+>
+> This README is a shorter companion reference for the files in this repository.
+> It uses the guide's paths and defaults; if the two ever differ, follow the guide.
+
+A small, dependency-free Python 3 service that periodically copies recent
+performance metrics from an HPE Alletra Storage MP X10000 cluster into a
+VictoriaMetrics instance, which can be on the same host or a remote one. It is
+intended to run as a `systemd` service that starts on boot. A Grafana dashboard
+for the imported metrics is included (see section 9).
 
 ---
 
@@ -19,16 +34,16 @@ The service runs a single loop:
    configured `match[]` series selector. The response is gzip-compressed.
 3. **Write the dump to disk.** The gzip payload is saved to
    `dump_dir/export_<UTC-timestamp>.json.gz`.
-4. **Import into local VictoriaMetrics.** The same gzip payload is `POST`ed to the
-   local `import_url` with `Content-Encoding: gzip`. If the import endpoint requires
-   credentials (for example VictoriaMetrics behind
+4. **Import into VictoriaMetrics.** The same gzip payload is `POST`ed to the
+   VictoriaMetrics endpoint set by `import_url` with `Content-Encoding: gzip`. If
+   the import endpoint requires credentials (for example VictoriaMetrics behind
    [vmauth](https://docs.victoriametrics.com/victoriametrics/vmauth/)), an
    `Authorization` header is added; see the `[local]` options.
 5. **Sleep** for the remainder of the interval, then repeat.
 
 An optional **backfill** can re-dump a longer window on a schedule to fill gaps
-(see the `[backfill]` config section), and a **manual backfill tool** can dump an
-arbitrary window on demand (see section 5).
+(see the `[backfill]` config section), and a **manual export tool** can export a
+recent window once, on demand (see section 5).
 
 ### Token renewal
 
@@ -46,9 +61,11 @@ consecutive dumps overlap. This guarantees no samples are missed if a cycle runs
 slightly late. Because each sample falls inside `window_seconds ÷
 dump_interval_seconds` successive windows (2× at the defaults, more if the window
 is a larger multiple of the interval), it is exported and re-imported that many
-times. The overlapping re-imports carry identical timestamps, which
-VictoriaMetrics collapses per series during background merges (and hides at query
-time), so the overlap does not permanently grow stored data.
+times. The overlapping re-imports carry identical timestamps. When VictoriaMetrics
+deduplication is enabled (`-dedup.minScrapeInterval=1s`, as the guide configures
+it), VictoriaMetrics collapses them per series during background merges (and
+hides them at query time), so the overlap only increases disk usage temporarily,
+until those merges run. See the `[backfill]` notes in section 6.
 
 ### Failure handling
 
@@ -96,14 +113,18 @@ systemd escalates to `SIGKILL`.
 
 - Reachability (DNS + firewall) to `auth_url`, `export_url`, and `import_url`.
 - Valid OAuth client credentials accepted by `auth_url` via the
-  `client_credentials` grant, returning JSON containing `access_token`.
-- The `export_url` **path must be the x10k cluster management IP or DNS name**.
-  (A 404 means the path is wrong, not an auth problem.)
-- A running **local VictoriaMetrics** reachable at `import_url`
+  `client_credentials` grant, returning JSON containing `access_token`. The
+  guide's *Create Client Credentials* section shows how to create them on the
+  X10000.
+- `auth_url` and `export_url` must point at the **X10000 cluster management IP
+  or FQDN** on port 443.
+- A running **VictoriaMetrics** instance reachable at `import_url`
   (default `http://localhost:8428/api/v1/import`), directly or through vmauth.
-  An import endpoint that requires credentials must be reached over `https://`.
+  It can be on the same host as the exporter or on a remote one. An import
+  endpoint that requires credentials must be reached over `https://`.
 
-**Filesystem permissions** (as the service user)
+**Filesystem permissions** (as the account the exporter runs as — `root` in the
+guide and in the steps below)
 
 - Write access to `dump_dir` (created automatically if missing).
 - Write access to the directory of `log_file` (default `/var/log/...`, which
@@ -115,16 +136,40 @@ systemd escalates to `SIGKILL`.
 
 ## 3. Installation
 
-Adjust paths to match your deployment. The examples assume the code lives at
-`/core/victoria_metrics_importer/x10k_performance_telemetry_dumper/`.
+These steps use the same locations as the Configuration Guide. They are also the
+locations the shipped `config.ini` and service unit expect:
 
-### 3.1 Place the configuration
+| What | Location |
+| --- | --- |
+| Python scripts | `/usr/local/bin/x10k_performance_telemetry_dumper/` |
+| Configuration file | `/etc/x10k_performance_telemetry_dumper/config.ini` |
+| Credentials file (optional) | `/etc/x10k_performance_telemetry_dumper/secrets.env` |
+| Exported files (`dump_dir`) | `/core/x10k_victoria_metrics_importer/local_exports` |
+| Log file (`log_file`) | `/var/log/x10k_performance_telemetry_dumper.log` |
+
+Like the guide, the steps run the exporter as `root`. If your security policy
+requires a dedicated service account, give that account ownership of the
+configuration file, credentials file, export directory and log path, and use it
+in place of `root` below.
+
+Run the commands from the directory that holds this repository's files (a clone
+or an unpacked download).
+
+### 3.1 Install the scripts and configuration
 
 ```bash
-sudo mkdir -p /etc/x10k_performance_telemetry_dumper
-sudo cp config.ini /etc/x10k_performance_telemetry_dumper/config.ini
+# Python scripts
+sudo mkdir -p /usr/local/bin/x10k_performance_telemetry_dumper/
+sudo cp ./*.py /usr/local/bin/x10k_performance_telemetry_dumper/
 
-# Edit endpoints and credentials for your environment
+# Configuration
+sudo mkdir -p /etc/x10k_performance_telemetry_dumper
+sudo cp ./config.ini /etc/x10k_performance_telemetry_dumper/config.ini
+
+# Directory for the exported files (dump_dir)
+sudo mkdir -p /core/x10k_victoria_metrics_importer/local_exports
+
+# Set export_url and auth_url to the X10000 management IP or FQDN
 sudo nano /etc/x10k_performance_telemetry_dumper/config.ini
 
 # Restrict access — the file may contain the client secret
@@ -147,6 +192,7 @@ DUMPER_CLIENT_SECRET=your-client-secret
 # DUMPER_IMPORT_PASSWORD=your-import-password
 # DUMPER_IMPORT_BEARER_TOKEN=your-import-token
 EOF
+sudo chown root:root /etc/x10k_performance_telemetry_dumper/secrets.env
 sudo chmod 600 /etc/x10k_performance_telemetry_dumper/secrets.env
 ```
 
@@ -154,15 +200,15 @@ The optional import-endpoint credentials work the same way: `DUMPER_IMPORT_USERN
 `DUMPER_IMPORT_PASSWORD` and `DUMPER_IMPORT_BEARER_TOKEN` take precedence over
 `[local] username`, `password` and `bearer_token`.
 
-Then reference it from the unit file (see below) with `EnvironmentFile=`.
+Then reference it from the unit file (section 3.3) with `EnvironmentFile=`.
 
 ### 3.3 Install the systemd unit
 
 ```bash
-sudo cp x10k-performance-telemetry-dumper.service /etc/systemd/system/
+sudo cp ./x10k-performance-telemetry-dumper.service /etc/systemd/system/
 ```
 
-Example unit (already provided in `x10k-performance-telemetry-dumper.service`):
+The provided unit already uses the locations above:
 
 ```ini
 [Unit]
@@ -172,15 +218,37 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Uncomment to load DUMPER_CLIENT_ID / DUMPER_CLIENT_SECRET (and any DUMPER_IMPORT_* credentials) from a root-only file (see README 3.2).
+# Uncomment the line below to load DUMPER_CLIENT_ID / DUMPER_CLIENT_SECRET (and any DUMPER_IMPORT_* credentials) from a root-only .env file (see README).
 # EnvironmentFile=/etc/x10k_performance_telemetry_dumper/secrets.env
-ExecStart=/usr/bin/python3 /core/victoria_metrics_importer/x10k_performance_telemetry_dumper/asynchronous_dump.py --config /etc/x10k_performance_telemetry_dumper/config.ini
+ExecStart=/usr/bin/python3 /usr/local/bin/x10k_performance_telemetry_dumper/asynchronous_dump.py --config /etc/x10k_performance_telemetry_dumper/config.ini
 Restart=always
 RestartSec=5
+# Give the service time to finish the in-flight cycle on stop.
 TimeoutStopSec=30
 
 [Install]
 WantedBy=multi-user.target
+```
+
+Create a drop-in that explicitly runs the exporter as `root`, matching the
+ownership and permissions used above:
+
+```bash
+sudo mkdir -p /etc/systemd/system/x10k-performance-telemetry-dumper.service.d
+sudo tee /etc/systemd/system/x10k-performance-telemetry-dumper.service.d/runtime-account.conf >/dev/null <<'EOF'
+[Service]
+User=root
+Group=root
+EOF
+```
+
+If you stored the credentials in `secrets.env` (section 3.2), uncomment the
+`EnvironmentFile=` line in the installed unit:
+
+```bash
+sudo nano /etc/systemd/system/x10k-performance-telemetry-dumper.service
+# Remove the leading "# " from:
+#   EnvironmentFile=/etc/x10k_performance_telemetry_dumper/secrets.env
 ```
 
 ### 3.4 Enable and start
@@ -193,17 +261,20 @@ sudo systemctl enable --now x10k-performance-telemetry-dumper
 ### 3.5 Verify
 
 ```bash
-# Service state
+# Service state — look for "Active: active (running)"
 systemctl status x10k-performance-telemetry-dumper
 
-# Live logs (journal)
+# Recent logs (journal) — look for "Wrote" and "Imported" lines
+journalctl -u x10k-performance-telemetry-dumper -n 100 --no-pager
+
+# Follow the logs live
 journalctl -u x10k-performance-telemetry-dumper -f
 
 # Or the file logger, if log_file is set
 tail -f /var/log/x10k_performance_telemetry_dumper.log
 
-# Confirm dumps are being written
-ls -lt /core/victoria_metrics_importer/local_dumps | head
+# Confirm exports are being written
+ls -lt /core/x10k_victoria_metrics_importer/local_exports | head
 ```
 
 ### 3.6 Managing the service
@@ -221,43 +292,59 @@ sudo systemctl disable x10k-performance-telemetry-dumper   # stop starting on bo
 
 ## 4. Running standalone (without systemd)
 
-```bash
-cd /core/victoria_metrics_importer/x10k_performance_telemetry_dumper
+The commands assume you are logged in as `root`, as in the guide.
 
-python3 asynchronous_dump.py --config ./config.ini
-# or via env var:
-DUMPER_CONFIG=./config.ini python3 asynchronous_dump.py
+```bash
+# Only if the credentials are in secrets.env (section 3.2): load them first
+source /etc/x10k_performance_telemetry_dumper/secrets.env
+export DUMPER_CLIENT_ID DUMPER_CLIENT_SECRET
+
+python3 /usr/local/bin/x10k_performance_telemetry_dumper/asynchronous_dump.py \
+    --config /etc/x10k_performance_telemetry_dumper/config.ini
 ```
 
-It runs in the foreground, logging to stdout (and to `log_file` if set). Press
-`Ctrl+C` to stop gracefully. `python3 asynchronous_dump.py --help` lists the flags.
+The config path can also be supplied through the `DUMPER_CONFIG` environment
+variable instead of `--config`.
+
+It runs in the foreground, logging to stdout (and to `log_file` if set), and
+does not start again after a reboot. Press `Ctrl+C` to stop gracefully.
+`python3 asynchronous_dump.py --help` lists the flags.
 
 ---
 
-## 5. One-time manual backfill (`manual_export.py`)
+## 5. One-time manual export (`manual_export.py`)
 
-`manual_export.py` performs a single on-demand export/import of a window you specify,
-then exits. It reuses the same `config.ini` (endpoints, auth, `dump_dir`), so it
-works whether or not the service is running.
+`manual_export.py` performs a single on-demand export/import of the most recent
+period you specify (24 hours by default), then exits. It reuses the same
+`config.ini` (endpoints, auth, `dump_dir`), so it works whether or not the
+service is running. As in section 4, the commands assume you are logged in as
+`root`.
 
 ```bash
-cd /core/victoria_metrics_importer/x10k_performance_telemetry_dumper
+# Only if the credentials are in secrets.env (section 3.2): load them first
+source /etc/x10k_performance_telemetry_dumper/secrets.env
+export DUMPER_CLIENT_ID DUMPER_CLIENT_SECRET
 
-python3 manual_export.py --duration 24h                 # last 24 hours
-python3 manual_export.py -c ./config.ini -d 90m          # last 90 minutes
-python3 manual_export.py -d 3600                          # bare number = seconds
+cd /usr/local/bin/x10k_performance_telemetry_dumper
+
+python3 manual_export.py -c /etc/x10k_performance_telemetry_dumper/config.ini --duration 24h   # last 24 hours
+python3 manual_export.py                                 # same: both values are the defaults
+python3 manual_export.py -d 90m                          # last 90 minutes
+python3 manual_export.py -d 3600                         # bare number = seconds
 ```
 
-- `--duration` / `-d` accepts `Ns`, `Nm`, `Nh`, `Nd`, or a plain integer (seconds).
+- `--duration` / `-d` defaults to `24h`. It accepts `Ns`, `Nm`, `Nh`, `Nd`, or a
+  plain integer (seconds).
 - `--config` / `-c` defaults to `/etc/x10k_performance_telemetry_dumper/config.ini`.
 - Dumps are written as `manual-export_<UTC>.json.gz` in `dump_dir` and imported
-  into the local VictoriaMetrics. The token is fetched (and retried once on a
-  401/403) exactly like the service.
+  into the VictoriaMetrics endpoint set by `import_url`. The token is fetched
+  (and retried once on a 401/403) exactly like the service.
 
 > The same storage note as the scheduled backfill applies: re-importing an
-> overlapping window creates transient extra on-disk parts, but VictoriaMetrics
-> collapses identical-timestamp samples per series during background merges, so it
-> does not permanently multiply stored data.
+> overlapping window creates transient extra on-disk parts, but with
+> deduplication enabled VictoriaMetrics collapses identical-timestamp samples per
+> series during background merges, so it does not permanently multiply stored
+> data.
 
 ---
 
@@ -276,7 +363,7 @@ Boolean values accept `true/false`, `yes/no`, `on/off`, `1/0`.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `dump_dir` | `/core/victoria_metrics_importer/local_dumps` | Directory where each export is written as `export_<UTC>.json.gz`. Created if missing. |
+| `dump_dir` | `/core/x10k_victoria_metrics_importer/local_exports` | Directory where each export is written as `export_<UTC>.json.gz`. Created if missing. |
 | `dump_interval_seconds` | `15` | Seconds between dump cycles. |
 | `window_seconds` | `30` | How much data each dump covers (`end = now`, `start = now - window`). Keep ≥ interval to avoid gaps. |
 | `log_file` | `/var/log/x10k_performance_telemetry_dumper.log` | Path to a log file. Empty → log to stdout/journal only. Parent directory must be writable; if it can't be opened the service warns and falls back to stdout. |
@@ -329,17 +416,17 @@ backfill on the first cycle, then every `interval_seconds`.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `export_url` | `https://<host>:443/api/v1/export` *(placeholder — replace)* | Full URL of the remote `.../api/v1/export` endpoint (host/IP + tenant path as needed). |
+| `export_url` | `https://<X10K_ManagementIP_or_FQDN>:443/api/v1/export` *(placeholder — replace)* | Export endpoint on the X10000. Replace the placeholder with the cluster management IP or FQDN. |
 | `match` | `{__name__!=""}` | Prometheus series selector passed as `match[]`. Default = all series. |
 | `verify_tls` | `false` | `true` = validate the server certificate against the system CA store. |
 | `use_proxy` | `false` | `false` = ignore `HTTP(S)_PROXY` env vars for this request. `true` = honor them. |
 | `timeout_seconds` | `60` | Per-request timeout for the export. |
 
-### `[local]` — local import endpoint
+### `[local]` — VictoriaMetrics import endpoint
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `import_url` | `http://localhost:8428/api/v1/import` | Full URL of the local VictoriaMetrics `.../api/v1/import` endpoint. |
+| `import_url` | `http://localhost:8428/api/v1/import` | Full URL of the VictoriaMetrics `/api/v1/import` endpoint. The endpoint can be local or remote. |
 | `verify_tls` | `false` | TLS verification for the import request (usually plain HTTP to localhost). |
 | `use_proxy` | `false` | Whether to honor proxy env vars for the import request. |
 | `timeout_seconds` | `60` | Per-request timeout for the import. |
@@ -358,13 +445,13 @@ that is rejected at startup. Redirects from the import endpoint are not followed
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `auth_url` | `https://<host>:443/oauth/token` *(placeholder — replace)* | OAuth token endpoint (`client_credentials` grant, HTTP basic auth). |
+| `auth_url` | `https://<X10K_ManagementIP_or_FQDN>:443/oauth/token` *(placeholder — replace)* | OAuth token endpoint on the X10000 (`client_credentials` grant, HTTP basic auth). Replace the placeholder with the cluster management IP or FQDN. |
 | `client_id` | *(placeholder — replace)* | OAuth client ID. Can instead be supplied via the `DUMPER_CLIENT_ID` env var (env wins). |
 | `client_secret` | *(placeholder — replace)* | OAuth client secret. Can instead be supplied via the `DUMPER_CLIENT_SECRET` env var (env wins). |
 | `token_refresh_interval` | `3300` | Renew the token when it is older than this many seconds (55 min, refreshing 5 min before a typical 1-hour token lifetime). |
 | `verify_tls` | `false` | TLS verification for the token request. Recommended `true` here — the client secret travels on this connection. |
 | `use_proxy` | `false` | Whether to honor proxy env vars for the token request. |
-| `timeout_seconds` | `30` | Per-request timeout for the token fetch. |
+| `timeout_seconds` | `60` | Per-request timeout for the token fetch. |
 
 ---
 
@@ -378,10 +465,11 @@ that is rejected at startup. Redirects from the import endpoint are not followed
   (`verify_tls = true`). With an internal CA, add it to the system trust store
   (`update-ca-certificates`) so verification succeeds. Connect by the DNS name in
   the certificate (not a bare IP) so hostname checks pass.
-- The `[local]` endpoint is typically `http://localhost:8428`, so TLS does not
-  apply there. If it requires credentials (e.g. vmauth), it must be `https://`, and
-  the credentials are best supplied through the `DUMPER_IMPORT_*` environment
-  variables (section 3.2) rather than `config.ini`.
+- When VictoriaMetrics runs on the same host, the `[local]` endpoint is
+  `http://localhost:8428`, so TLS does not apply there. If it requires credentials
+  (e.g. vmauth), it must be `https://`, and the credentials are best supplied
+  through the `DUMPER_IMPORT_*` environment variables (section 3.2) rather than
+  `config.ini`.
 
 ---
 
@@ -391,13 +479,31 @@ that is rejected at startup. Redirects from the import endpoint are not followed
 | --- | --- |
 | `export returned HTTP 404` | Wrong `export_url` path. Single-node uses `/api/v1/export`; cluster uses `/select/<accountID>/prometheus/api/v1/export`. |
 | `export returned HTTP 401/403` | Token rejected. The service auto-refreshes and retries once; if it persists, check `client_id`/`client_secret` and the `auth_url`. |
-| `Token endpoint returned HTTP ...` | Bad credentials, wrong `auth_url`, or the grant type isn't accepted. |
+| `Token request returned HTTP ...` | Bad credentials, wrong `auth_url`, or the grant type isn't accepted. |
 | `CERTIFICATE_VERIFY_FAILED` | `verify_tls = true` but the CA isn't trusted, or you're connecting by IP not the cert's hostname. Add the CA or use the DNS name. |
 | Can't write the log file | The `log_file` directory isn't writable by the service user. The service logs a warning and falls back to stdout/journal only; point `log_file` elsewhere or fix permissions to restore file logging. |
 | Disk filling up | `delete_after_import = false` and `keep_last_dumps = 0` keeps every dump. Set `keep_last_dumps` to a rolling limit, set `delete_after_import = true`, or add external cleanup for `dump_dir`. |
-| `import returned HTTP ...` | Local VictoriaMetrics not running/reachable at `import_url`, or payload rejected. |
+| `Import request returned HTTP ...` | VictoriaMetrics not running/reachable at `import_url`, or payload rejected. Check the endpoint, the network path and the VictoriaMetrics service. |
 | `Import endpoint requires credentials (HTTP 401/403)` | The endpoint (e.g. vmauth) needs authentication. Set `[local] username`/`password` or `bearer_token`, or the `DUMPER_IMPORT_*` env vars. |
 | `Import endpoint rejected the credentials (HTTP 401/403)` | The configured import credentials don't match a vmauth user. Check `username`/`password` or `bearer_token`. |
 | `Import endpoint redirected (HTTP 3xx)` | Redirects are not followed. Set `import_url` to the final URL (scheme, host, port and path). |
 | Startup: `[local] import_url must use https://...` | Import credentials are configured but `import_url` is not `https://`. Use the endpoint's `https://` URL. |
 | Startup: `[local] import_url must not contain credentials...` | Remove `user:pass@` from `import_url` and use `[local] username`/`password` or `bearer_token` instead. |
+
+---
+
+## 9. Grafana dashboard
+
+The Configuration Guide imports a dashboard file it calls
+`x10_live_monitoring_grafana_dashboard.json`. This repository provides that
+dashboard as two exports of the same dashboard in different formats. Import
+whichever one suits your Grafana version:
+
+| File | Format |
+| --- | --- |
+| `x10000_live_monitoring_grafana_dashboard_V1.json` | Classic dashboard JSON. Use this one on Grafana versions without the v2 dashboard schema, or if unsure. |
+| `x10000_live_monitoring_grafana_dashboard_V2.json` | Grafana v2 dashboard schema (`dashboard.grafana.app/v2`), for Grafana versions that support it. |
+
+Follow the import steps in the guide (**Dashboards → New → Import → Upload
+dashboard JSON file**), and select the Prometheus data source that points at
+VictoriaMetrics when asked for a data source.

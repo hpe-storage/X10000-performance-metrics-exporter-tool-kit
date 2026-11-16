@@ -10,6 +10,7 @@ without changing the running service.
 Reuses the configuration and logic from ``asynchronous_dump.py``.
 
 Examples:
+    python3 manual_export.py                    # last 24 hours (default)
     python3 manual_export.py --duration 24h
     python3 manual_export.py -c ./config.ini -d 90m
     python3 manual_export.py -d 3600            # bare number = seconds
@@ -24,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import asynchronous_dump as dumper 
 
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+DEFAULT_DURATION = "24h"
 
 
 def parse_duration(text):
@@ -52,9 +54,10 @@ def main(argv=None):
     ap.add_argument(
         "-d",
         "--duration",
-        required=True,
+        default=DEFAULT_DURATION,
         type=parse_duration,
-        help="How much recent data to backfill: e.g. 30s, 90m, 24h, 2d, or seconds.",
+        help="How much recent data to backfill: e.g. 30s, 90m, 24h, 2d, or seconds "
+        f"(default: {DEFAULT_DURATION}).",
     )
     args = ap.parse_args(argv)
 
