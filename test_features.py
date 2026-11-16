@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright Hewlett Packard Enterprise Development LP 
+# SPDX-License-Identifier: MIT
 """Feature tests for the X10k Performance Telemetry Dumper.
 
 Mocks the HTTP layer so no real remote/local endpoints are needed.
